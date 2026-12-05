@@ -1,12 +1,13 @@
-const CACHE_NAME = 'retirepilot-shell-v19';
+const CACHE_NAME = 'retirepilot-shell-v20';
 const APP_SHELL = [
   './',
   './index.html',
-  './styles.css?v=19',
+  './styles.css?v=20',
   './main.js',
   './sw-register.js',
   './kis-catalog.js',
   './rules.js',
+  './fees.js',
   './favicon.svg',
   './app-icon.svg',
   './manifest.webmanifest',

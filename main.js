@@ -993,6 +993,40 @@ function renderRulePanel() {
     <small class="rule-foot">${asOf ? `지수 기준일 ${escapeHtml(asOf)}${stale ? ' · 오래된 데이터입니다. 규칙 알림을 쓰지 않습니다.' : ''} · ` : ''}과거 시험 결과이며 미래 수익을 보장하지 않습니다. 개인 맞춤 투자 조언이 아닙니다.</small>`;
 }
 
+let catalogCodeByName = null;
+// 직접 입력한 상품은 종목코드가 없을 수 있어, 한국투자증권 목록의 상품명(공백 무시)으로 코드를 찾는다.
+function catalogCodeOf(item) {
+  if (item.code) return String(item.code);
+  if (!window.KIS_CATALOG?.items) return null;
+  if (!catalogCodeByName) catalogCodeByName = new Map(window.KIS_CATALOG.items.map(entry => [normalizedName(entry.name), entry.code]));
+  return catalogCodeByName.get(normalizedName(item.name)) || null;
+}
+
+const feeText = value => (value === null || value === undefined ? '보수 미표기' : `${Number(Number(value).toFixed(4))}%`);
+
+function renderFeePanel() {
+  const host = $('#fee-panel');
+  if (!host) return;
+  const fees = window.RetirePilotFees;
+  const signedIn = !hostedMode || Boolean(authSession?.access_token);
+  const holdings = visibleHoldings().map(item => ({ code: catalogCodeOf(item), name: item.name, value: Number(item.value) || 0 }));
+  const report = fees && window.KIS_CATALOG?.items && signedIn && !isPublicGuest() ? fees.feeReport(holdings, window.KIS_CATALOG.items) : null;
+  if (!report || !report.rows.length) { host.hidden = true; host.innerHTML = ''; return; }
+  host.hidden = false;
+  const t = report.totals;
+  const rows = report.rows.map(row => {
+    const alternatives = row.alternatives.map(alt => `${escapeHtml(alt.name)} ${feeText(alt.fee)}(연 약 ${won(alt.annualSaving)} 적음)`).join(' · ');
+    const tag = row.fee === null ? ['info', '보수 미표기'] : row.bestSaving >= 1000 ? ['watch', '더 낮은 상품 있음'] : row.alternatives.length ? ['good', '차이 작음'] : ['good', row.sameCount > 1 ? '같은 지수 중 최저' : '비교 대상 없음'];
+    const detail = row.fee === null ? '목록에 보수가 없습니다.' : row.sameCount > 1 ? `같은 지수·같은 방식 ${row.sameCount}개 중 보수가 낮은 순서로 ${row.rank}번째입니다.${alternatives ? ' 더 낮은 상품: ' + alternatives : ''}` : '목록에서 같은 지수·같은 방식의 상품을 찾지 못했습니다.';
+    return `<div class="rule-row"><div><strong>${escapeHtml(row.name)} · 총보수 ${feeText(row.fee)}${row.annualCost === null ? '' : ` · 연 약 ${won(row.annualCost)}`}</strong><small>${escapeHtml(row.group)} · 평가금액 ${won(row.value)}</small><small>${detail}</small></div><span class="status-tag ${tag[0]}">${tag[1]}</span></div>`;
+  }).join('');
+  const summary = `<div class="rule-row"><div><strong>비교한 상품 ${report.rows.length}개 · 평가금액 ${won(t.covered)} · 연 총보수 약 ${won(t.annualCost)}${t.weightedFee === null ? '' : ` (평균 ${feeText(t.weightedFee)})`}</strong><small>${t.potentialSaving > 0 ? `같은 지수의 가장 낮은 보수 상품과 비교하면 연 약 ${won(t.potentialSaving)} 차이가 납니다.` : '같은 지수 안에서 더 낮은 보수 상품이 없습니다.'}${report.unmatched.length ? ` 목록에 없는 상품 ${report.unmatched.length}개(펀드·예금·우리은행 상품 등)는 비교하지 않았습니다.` : ''}</small></div></div>`;
+  const asOf = window.KIS_CATALOG.asOf ? `한국투자증권 퇴직연금 ETF 목록 ${escapeHtml(window.KIS_CATALOG.asOf)} 기준` : '한국투자증권 퇴직연금 ETF 목록 기준';
+  host.innerHTML = `<div class="panel-head"><div><h3>보유 상품 보수 비교</h3><p>${asOf}의 총보수로 계산한 추정치입니다. 주문이 아니라 참고용입니다.</p></div></div>
+    <div class="rule-list">${summary}${rows}</div>
+    <small class="rule-foot">같은 지수는 운용사 이름을 뺀 상품명이 같고 방식(TR, 액티브, 환헤지, 레버리지, 인버스, 합성)이 같은 상품입니다. 총보수만 비교했고 기타 비용, 추적 오차, 거래량(호가 차이), 교체할 때의 매매 차이는 포함하지 않았습니다. 목록 기준일 이후 보수가 바뀌었을 수 있습니다. 개인 맞춤 투자 조언이 아닙니다.</small>`;
+}
+
 function trendRate(value) {
   return Number.isFinite(value) ? signed(value) : '—';
 }
@@ -1412,6 +1446,7 @@ function renderLimitSimulation() {
 function render() {
   updateWooriImportPanel();
   renderRulePanel();
+  renderFeePanel();
   renderTotals();
   renderHoldings();
   renderRecommendations();
