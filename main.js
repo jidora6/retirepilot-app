@@ -70,6 +70,7 @@ let catalogPerformance = { account: '', codes: new Set(), loading: false, error:
 let wooriImportMode = null;
 let pendingHoldingImport = null;
 let migrationPromptDismissed = false;
+let enteredAtSupported = true;          // holdings.entered_at 열(직접 입력 상품의 마지막 입력 시각)이 있는지. 없으면 빼고 읽고 쓴다.
 const $ = selector => document.querySelector(selector);
 const isPublicGuest = () => hostedMode && guestMode && !authSession?.access_token;
 const escapeHtml = value => String(value).replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
@@ -402,6 +403,7 @@ function holdingForDatabase(item, index = 0, sourceOverride = null) {
     market_price: item.marketPrice === undefined || item.marketPrice === null ? null : Number(item.marketPrice),
     market_price_date: dateForDatabase(item.marketPriceDate),
     market_updated_at: item.marketUpdatedAt || null,
+    ...(enteredAtSupported ? { entered_at: item.enteredAt || null } : {}),
     sort_order: Number.isInteger(item.sortOrder) ? item.sortOrder : index,
   };
 }
@@ -426,6 +428,7 @@ function holdingFromDatabase(row) {
     marketPrice: row.market_price === null ? undefined : Number(row.market_price),
     marketPriceDate: row.market_price_date || null,
     marketUpdatedAt: row.market_updated_at || null,
+    enteredAt: row.entered_at || null,
     sortOrder: Number(row.sort_order || 0),
   };
 }
@@ -433,7 +436,15 @@ function holdingFromDatabase(row) {
 async function loadSupabaseHoldings() {
   if (!hostedMode) return data.holdings;
   const select = 'id,record_key,account_key,product_name,product_type,product_code,evaluation_amount,quantity,average_purchase_price,official_evaluation_amount,return_rate,limit_class,source,memo,is_market_estimated,market_price,market_price_date,market_updated_at,sort_order';
-  const rows = await holdingsRequest(`?select=${select}&order=sort_order.asc,created_at.asc`);
+  let rows;
+  try {
+    rows = await holdingsRequest(`?select=${select}${enteredAtSupported ? ',entered_at' : ''}&order=sort_order.asc,created_at.asc`);
+  } catch (error) {
+    // entered_at 열을 추가하는 SQL(202612110001)을 아직 실행하지 않은 DB에서도 앱이 열리도록 한 번만 열 없이 다시 읽는다.
+    if (!enteredAtSupported || !/entered_at/.test(String(error.message))) throw error;
+    enteredAtSupported = false;
+    rows = await holdingsRequest(`?select=${select}&order=sort_order.asc,created_at.asc`);
+  }
   data = { accounts: structuredClone(EMPTY_PORTFOLIO.accounts), holdings: (rows || []).map(holdingFromDatabase) };
   render();
   return data.holdings;
@@ -981,9 +992,14 @@ function renderRulePanel() {
   }).join('') || '<div class="rule-row"><div><strong>지수 상태를 불러오지 못했습니다</strong><small>market.json이 없거나 읽지 못했습니다. 지수 규칙은 표시되지 않습니다.</small></div><span class="status-tag info">확인 불가</span></div>';
   const accountRows = ruleReports().map(({ account, report }) => {
     const risk = report.risk;
-    const [cls, text] = ({ ok: ['good', '목표 내'], 'below-target': ['info', '목표보다 낮음'], 'above-target': ['watch', '목표 초과'], 'near-limit': ['watch', '한도 근접'], 'over-limit': ['danger', '한도 초과'] }[risk.status]) || ['info', '확인'];
+    const [cls, text] = ({ ok: ['good', '목표 내'], 'below-target': risk.lookThroughShare !== null && risk.lookThroughShare >= risk.goal - window.RetirePilotRules.DEFAULTS.belowTargetGap ? ['info', '한도 기준만 낮음'] : ['info', '목표보다 낮음'], 'above-target': ['watch', '목표 초과'], 'near-limit': ['watch', '한도 근접'], 'over-limit': ['danger', '한도 초과'] }[risk.status]) || ['info', '확인'];
     const mix = report.mix.total ? `<small>안전자산 중 장기채 추정 ${(report.mix.longShare * 100).toFixed(0)}%</small>` : '';
-    return `<div class="rule-row"><div><strong>${escapeHtml(account.name)} · ${escapeHtml(risk.title)}</strong><small>${escapeHtml(risk.detail)}</small>${mix}</div><span class="status-tag ${cls}">${text}</span></div>`;
+    const look = report.lookThrough?.total ? `<small>TDF 속 주식까지 넣은 주식 비중 추정 ${(report.lookThrough.share * 100).toFixed(0)}%${report.lookThrough.tdfValue ? ' (TDF 목표연도로 계산한 대략값, 실제 비중은 운용보고서 기준)' : ''}</small>` : '';
+    const fresh = report.freshness || {};
+    const input = fresh.status === 'fresh' ? `<small>직접 입력 상품 ${fresh.count}개 · 가장 오래된 입력 ${fresh.days}일 전</small>`
+      : fresh.status === 'stale' ? `<small>직접 입력 상품 ${fresh.count}개 · 가장 오래된 입력 ${fresh.days}일 전 (기준 ${fresh.limit}일 초과, 다시 입력 필요)</small>`
+      : fresh.status === 'unknown' ? `<small>직접 입력 상품 ${fresh.count}개 중 ${fresh.missing}개는 입력일 기록 없음</small>` : '';
+    return `<div class="rule-row"><div><strong>${escapeHtml(account.name)} · ${escapeHtml(risk.title)}</strong><small>${escapeHtml(risk.detail)}</small>${look}${mix}${input}</div><span class="status-tag ${cls}">${text}</span></div>`;
   }).join('') || '<div class="rule-row"><div><strong>보유상품이 없습니다</strong><small>상품을 추가하거나 잔고를 조회하면 규칙을 점검합니다.</small></div></div>';
   const stale = marketStatus && rules.buildReport({ holdings: [], summary: null, market: marketStatus }).stale;
   const asOf = marketStatus?.asOf ? rules.dateText(marketStatus.asOf) : '';
@@ -1330,11 +1346,13 @@ async function applyWooriImport() {
     toast(`우리은행 DC에서 확인한 후보 ${imported.length}개를 등록했습니다.`);
   } else {
     const previous = data.holdings.filter(item => item.account === 'woori-dc');
+    const importedAt = new Date().toISOString();
     const next = imported.map((item, index) => ({
       id: globalThis.crypto?.randomUUID?.() || `woori:${Date.now()}:${index}`,
       recordKey: `woori-dc:${item.code || normalizedName(item.name)}`.slice(0, 200), name: item.name, code: item.code || undefined, quantity: item.quantity ?? undefined,
       averagePrice: item.averagePrice ?? undefined, type: guessWooriType(item.name), account: 'woori-dc',
       value: item.value ?? (item.quantity && item.averagePrice ? item.quantity * item.averagePrice : 0), officialValue: item.value ?? null, return: item.return ?? 0, source: 'woori-import',
+      enteredAt: importedAt,
     }));
     data.holdings = [...data.holdings.filter(item => item.account !== 'woori-dc'), ...next];
     if (hostedMode) {
@@ -2183,10 +2201,11 @@ $('#product-form').addEventListener('submit', async event => {
     return;
   }
   const existing = data.holdings.find(item => String(item.id) === String(editingId));
-  if (existing) Object.assign(existing, { name, type, account, value, return: rate, limitClass, memo });
+  const enteredAt = new Date().toISOString();   // 직접 입력 값을 저장한 시각 - 30일 넘으면 갱신 알림
+  if (existing) Object.assign(existing, { name, type, account, value, return: rate, limitClass, memo, enteredAt });
   else {
     const id = globalThis.crypto?.randomUUID?.() || `manual:${Date.now()}`;
-    data.holdings.push({ id, recordKey: `manual:${id}`, name, type, account, value, return: rate, limitClass, memo, source: 'manual' });
+    data.holdings.push({ id, recordKey: `manual:${id}`, name, type, account, value, return: rate, limitClass, memo, source: 'manual', enteredAt });
   }
   const button = $('#product-submit');
   button.disabled = true;

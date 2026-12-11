@@ -4,9 +4,11 @@
 //  2. 안전자산은 단기채·예금이 중심. 장기 국채는 안전 분류여도 가격이 크게 움직여서 안전자산의 절반을 넘기지 않는다.
 //  3. 지수(코스피, S&P500)가 200일선 아래로 10거래일 연속이면 그 지수 쪽 주식 비중의 절반을 안전자산으로 옮기는 것을 검토한다.
 //  4. 지수가 하루 -5% 이하이거나 5일 -8% 이하이면 20거래일 동안 같은 검토를 한다(급락 경보).
+//  5. 적격 TDF는 한도 계산에서 100%군이지만 안에 주식이 들어 있어, 주식 비중은 TDF 목표연도로 따로 추정해 함께 보여 준다.
+//  6. 직접 입력한 상품(우리은행 DC, 펀드 등)은 마지막 입력 후 30일이 지나면 다시 입력하라고 알린다.
 // 지수 상태는 매일 갱신되는 market.json(scripts/build_performance_json.py)에서 읽는다. 과거 성과는 미래를 보장하지 않으며 개인 맞춤 조언이 아니다.
 (function (root) {
-  const DEFAULTS = { target: 0.6, limit: 0.7, nearLimitGap: 0.05, targetTolerance: 0.05, belowTargetGap: 0.1, longBondMaxShare: 0.5, staleDays: 7, crashWindow: 20 };
+  const DEFAULTS = { target: 0.6, limit: 0.7, nearLimitGap: 0.05, targetTolerance: 0.05, belowTargetGap: 0.1, longBondMaxShare: 0.5, staleDays: 7, crashWindow: 20, inputStaleDays: 30 };
 
   const US_NAME = /미국|S&P|나스닥|NASDAQ/i;
   const KR_NAME = /코스피|KOSPI|코스닥|KOSDAQ|KODEX ?200|TIGER ?200|국내/i;
@@ -66,7 +68,55 @@
     return { level: 'normal', halve: false, title: `${index.name} 200일선 위`, detail: '규칙상 조치 구간이 아닙니다.' };
   }
 
-  function assessRisk(summary, target, settings = {}) {
+  // TDF 주식 비중 대략값: 목표연도까지 남은 해마다 2%p, 35%~80% 사이. 운용사별 실제 비중은 운용보고서가 기준이다.
+  function tdfEquityWeight(name, year) {
+    const match = String(name || '').match(/TDF\s*(20\d{2})/i) || String(name || '').match(/(20\d{2})/);
+    if (!match) return 0.5;
+    const years = Number(match[1]) - year;
+    return Math.min(0.8, Math.max(0.35, 0.35 + 0.02 * years));
+  }
+
+  // 상품 하나가 주식에 노출된 비율(0~1) 추정. 상품명과 한도 분류만으로 계산한다.
+  function equityWeight(item, classify, year) {
+    const name = String(item.name || '');
+    const type = String(item.type || '');
+    const cls = classify ? classify(item) : null;
+    if (/TDF/i.test(name) || /TDF/i.test(type) || cls === 'qualified-tdf') return tdfEquityWeight(name, year);
+    if (cls === 'safe-100' || /정기예금|현금/.test(type)) return 0;
+    if (/채권|국고채|국채|단기|머니마켓|CD금리|KOFR|금현물|골드|리츠/i.test(name) || /채권|금현물/.test(type)) return 0;
+    if (/혼합/.test(name)) return 0.5;
+    return 1;
+  }
+
+  function equityLookThrough(holdings, classify, year) {
+    let total = 0, equity = 0, tdfValue = 0, tdfEquity = 0;
+    for (const item of holdings) {
+      const value = Number(item.value || 0);
+      const w = equityWeight(item, classify, year);
+      total += value;
+      equity += value * w;
+      if (/TDF/i.test(String(item.name || '')) || /TDF/i.test(String(item.type || '')) || (classify && classify(item) === 'qualified-tdf')) {
+        tdfValue += value;
+        tdfEquity += value * w;
+      }
+    }
+    return { total, equity, share: total ? equity / total : 0, tdfValue, tdfEquity };
+  }
+
+  // 직접 입력한 상품의 마지막 입력 시각. enteredAt이 없는 상품이 있으면 기록 없음(unknown)으로 본다.
+  function inputFreshness(holdings, settings = {}) {
+    const o = { ...DEFAULTS, ...settings };
+    const now = Number.isFinite(o.now) ? o.now : Date.now();
+    const manual = holdings.filter(item => item.source !== 'kis-live');
+    if (!manual.length) return { status: 'none', count: 0 };
+    const times = manual.map(item => Date.parse(item.enteredAt || ''));
+    if (times.some(time => !Number.isFinite(time))) return { status: 'unknown', count: manual.length, missing: times.filter(time => !Number.isFinite(time)).length };
+    const oldest = Math.min(...times);
+    const days = Math.floor((now - oldest) / 86400000);
+    return { status: days > o.inputStaleDays ? 'stale' : 'fresh', count: manual.length, oldest: new Date(oldest).toISOString(), days, limit: o.inputStaleDays };
+  }
+
+  function assessRisk(summary, target, settings = {}, lookThrough = null) {
     const o = { ...DEFAULTS, ...settings };
     const goal = Number.isFinite(target) ? target : o.target;
     if (!summary || !summary.total) return { share: 0, goal, status: 'empty', title: '보유상품이 없습니다', detail: '' };
@@ -85,10 +135,13 @@
       detail = `목표 ${pct(goal)}보다 ${pct(share - goal)} 높습니다. 위험자산을 줄이거나 안전자산을 늘려 목표에 맞추는 것을 검토합니다.`;
     } else if (share < goal - o.belowTargetGap) {
       status = 'below-target';
-      detail = `목표 ${pct(goal)}보다 ${pct(goal - share)} 낮습니다. 방어적인 구성입니다(수익 기회는 줄어듭니다).`;
+      const tdfHidden = lookThrough && lookThrough.tdfValue > 0 && lookThrough.share >= goal - o.belowTargetGap;
+      detail = tdfHidden
+        ? `한도 기준으로는 목표 ${pct(goal)}보다 ${pct(goal - share)} 낮지만, 적격 TDF ${Math.round(lookThrough.tdfValue).toLocaleString('ko-KR')}원은 한도 계산에서만 빠질 뿐 안에 주식이 들어 있습니다. TDF 속 주식까지 넣은 주식 비중은 약 ${pct(lookThrough.share)}로 추정돼 방어적인 구성이 아닙니다.`
+        : `목표 ${pct(goal)}보다 ${pct(goal - share)} 낮습니다. 방어적인 구성입니다(수익 기회는 줄어듭니다).`;
     }
     if (summary.unverified > 0) detail += ` 분류 확인이 필요한 상품 ${Math.round(summary.unverified).toLocaleString('ko-KR')}원은 위험자산으로 계산했습니다.`;
-    return { share, goal, status, title: `위험자산 비중 ${pct(share)}`, detail };
+    return { share, goal, status, title: `위험자산 비중(한도 기준) ${pct(share)}`, detail, lookThroughShare: lookThrough ? lookThrough.share : null };
   }
 
   function safeAssetMix(holdings, classify) {
@@ -101,7 +154,9 @@
   // holdings: 화면의 보유상품 목록, summary: limitSummary 결과, market: market.json, classify: 한도 분류 함수
   function buildReport({ holdings = [], summary, market, target, classify, now = Date.now(), settings = {} }) {
     const o = { ...DEFAULTS, ...settings };
-    const risk = assessRisk(summary, target, o);
+    const lookThrough = equityLookThrough(holdings, classify, new Date(now).getFullYear());
+    const risk = assessRisk(summary, target, o, holdings.length ? lookThrough : null);
+    const freshness = inputFreshness(holdings, { ...o, now });
     const sleeves = { KR: { value: 0, items: [] }, US: { value: 0, items: [] } };
     for (const item of holdings) {
       const sleeve = sleeveOf(item);
@@ -134,8 +189,18 @@
         meta: [['장기채 추정 비중', (mix.longShare * 100).toFixed(0) + '%'], ['기준', `안전자산의 ${(o.longBondMaxShare * 100).toFixed(0)}% 이하`]],
       });
     }
-    return { risk, markets, sleeves, stale, mix, alerts, asOf: market && market.asOf ? dateText(market.asOf) : null };
+    if (freshness.status === 'stale' || freshness.status === 'unknown') {
+      alerts.unshift({
+        id: 'rule-input-stale', level: 'warn',
+        title: freshness.status === 'stale' ? `직접 입력한 상품을 ${freshness.days}일째 갱신하지 않았습니다` : '직접 입력한 상품의 입력일 기록이 없습니다',
+        text: freshness.status === 'stale'
+          ? `자동 조회가 안 되는 상품 ${freshness.count}개는 마지막으로 입력한 값(가장 오래된 것 ${dateText(freshness.oldest.slice(0, 10))})으로 계산하고 있습니다. 금융기관 앱의 보유상품 표를 다시 가져오거나 금액을 수정하면 평가금액·수익률·위험자산 비중이 최신으로 바뀝니다.`
+          : `자동 조회가 안 되는 상품 ${freshness.count}개 중 ${freshness.missing}개는 언제 입력했는지 기록이 없습니다. 금융기관 앱의 보유상품 표를 한 번 다시 가져오거나 금액을 수정하면 그때부터 경과일을 알려 드립니다.`,
+        meta: [['기준', `${o.inputStaleDays}일`], ['직접 입력 상품', `${freshness.count}개`], ['상태', freshness.status === 'stale' ? `${freshness.days}일 경과` : '기록 없음']],
+      });
+    }
+    return { risk, markets, sleeves, stale, mix, alerts, lookThrough, freshness, asOf: market && market.asOf ? dateText(market.asOf) : null };
   }
 
-  root.RetirePilotRules = { DEFAULTS, sleeveOf, isLongBond, marketRule, assessRisk, safeAssetMix, buildReport, dateText };
+  root.RetirePilotRules = { DEFAULTS, sleeveOf, isLongBond, marketRule, tdfEquityWeight, equityWeight, equityLookThrough, inputFreshness, assessRisk, safeAssetMix, buildReport, dateText };
 })(typeof window !== 'undefined' ? window : globalThis);
